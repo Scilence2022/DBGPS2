@@ -6,6 +6,7 @@
 #include <zlib.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <time.h>
 #include <math.h>
 #include <string.h>
@@ -309,7 +310,8 @@ typedef struct { // global data structure for kt_pipeline()
 
 typedef struct { // data structure for each step in kt_pipeline()
     pldat_t *p;
-    int n, m, sum_len, nk;
+    int n, m;
+    int64_t nk;
     int *len;
     char **seq;
     buf_c4_t *buf;
@@ -328,27 +330,28 @@ static void *worker_pipeline(void *data, int step, void *in) // callback for kt_
     pldat_t *p = (pldat_t*)data;
     if (step == 0) { // step 1: read a block of sequences
         int ret;
+        int64_t input_bases = 0;
         stepdat_t *s;
         CALLOC(s, 1);
         s->p = p;
         while ((ret = kseq_read(p->ks)) >= 0) {
-            int l = p->ks->seq.l;
-            if (l < p->k) continue;
+            if (ret < p->k) continue;
+            int len = ret < p->read_len ? ret : p->read_len;
             if (s->n == s->m) {
                 s->m = s->m < 16? 16 : s->m + (s->n>>1);
                 REALLOC(s->len, s->m);
                 REALLOC(s->seq, s->m);
             }
-            MALLOC(s->seq[s->n], l);
-            memcpy(s->seq[s->n], p->ks->seq.s, l);
-            s->len[s->n++] = l;
-            s->sum_len += l;
-            s->nk += l - p->k + 1;
-            if (s->sum_len >= p->block_len)
+            MALLOC(s->seq[s->n], len);
+            memcpy(s->seq[s->n], p->ks->seq.s, len);
+            s->len[s->n++] = len;
+            s->nk += len - p->k + 1;
+            input_bases += ret;
+            if (input_bases >= p->block_len)
                 break;
         }
         if (ret < -1) p->read_error = 1;
-        if (s->sum_len == 0) free(s);
+        if (s->n == 0) free(s);
         else return s;
     } else if (step == 1) { // step 2: extract k-mers
         stepdat_t *s = (stepdat_t*)in;
@@ -360,12 +363,7 @@ static void *worker_pipeline(void *data, int step, void *in) // callback for kt_
             MALLOC(s->buf[i].a, m);
         }
         for (i = 0; i < s->n; ++i) {
-            //read_len
-            if(p->read_len > 0 && p->read_len < s->len[i]){
-                count_seq_buf(s->buf, p->k, p->h->p, p->read_len, s->seq[i]);
-            }else{
-                count_seq_buf(s->buf, p->k, p->h->p, s->len[i], s->seq[i]);
-            }
+            count_seq_buf(s->buf, p->k, p->h->p, s->len[i], s->seq[i]);
             free(s->seq[i]);
         }
         free(s->seq); free(s->len);
@@ -463,20 +461,7 @@ int crc16_check(unsigned char *data, int data_len)
 }
 
 unsigned short kmer_cov(uint64_t kmer, uint64_t mask, kc_c4x_t *h){
-
-    int j, x, cov=0;
-    uint64_t hash_key = hash64(kmer, mask);
-    if (h->bloom && !dbgps_bloom_contains(h->bloom, hash_key)) return 0;
-    j = hash_key & ((1<<KC_BITS) - 1);
-    if(kh_size(h->h[j]) < 1){return 0;}
-
-    hash_key = hash_key >> KC_BITS<< KC_BITS;
-    x = kc_c4_get(h->h[j], hash_key);
-    //if(x == 0){return 50;} //To avoid of segment fault
-    if(x != kh_end(h->h[j]) && kh_exist(h->h[j], x)){
-        cov = kh_key(h->h[j], x) & KC_MAX;
-    }
-    return cov;
+    return c4x_lookup(h, hash64(kmer, mask));
 }
 
 // Forward declaration to resolve circular reference
@@ -797,7 +782,16 @@ int main(int argc, char *argv[])
     ketopt_t o = KETOPT_INIT;
     while ((c = ketopt(&o, argc, argv, 1, "k:p:b:t:c:l:a:b:i:C:r:R:m:s:o:M:E:B:F:", 0)) >= 0) {
         if (c == 'k') k = atoi(o.arg);
-        else if (c == 'p') p = atoi(o.arg);
+        else if (c == 'p') {
+            /* Partition counts and loop bounds use signed int (1 << p). */
+            int max_p = (int)(sizeof(int) * CHAR_BIT) - 2;
+            uint64_t width;
+            if (parse_index(o.arg, &width) < 0 || width < KC_BITS || width > max_p) {
+                fprintf(stderr, "ERROR: -p requires a partition width from %d to %d bits\n", KC_BITS, max_p);
+                return 1;
+            }
+            p = (int)width;
+        }
         else if (c == 't') n_thread = atoi(o.arg);
         else if (c == 'c') min_cov = atoi(o.arg);
         else if (c == 'C') max_cov = atoi(o.arg);
@@ -848,7 +842,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "  -k INT     k-mer size [%d]\n", k);
         fprintf(stderr, "  -i INT     length of index [%d] bp\n", index_len);
         fprintf(stderr, "  -l INT     data encoding length [%d] bp\n", payload_len);
-        //fprintf(stderr, "  -p INT     prefix length [%d]\n", p);
+        fprintf(stderr, "  -p INT     partition prefix length in bits [%d]\n", p);
         fprintf(stderr, "  -t INT     number of threads [%d]\n", n_thread);
         fprintf(stderr, "  -c INT     k-mer coverage cut-off for exclusion of noise k-mers [%d]\n", min_cov);
         fprintf(stderr, "  -C INT     Switch on k-mer coverage testing mode.  [%d]\n", max_cov);
@@ -868,8 +862,9 @@ int main(int argc, char *argv[])
         fprintf(stderr, "\n");
         return 1;
     }
-    if (p < KC_BITS) {
-        fprintf(stderr, "ERROR: -p should be at least %d\n", KC_BITS);
+    if (count_bloom_shift && count_bloom_shift < p + DBGPS_BLOOM_BLOCK_SHIFT) {
+        fprintf(stderr, "ERROR: -F requires at least %d bits of shift with -p %d\n",
+                p + DBGPS_BLOOM_BLOCK_SHIFT, p);
         return 1;
     }
 

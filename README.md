@@ -78,6 +78,7 @@ DBGPS2 [options] <input file>
 
 Options:
   -k INT     k-mer size
+  -p INT     partition prefix width in bits (default 14)
   -i INT     length of index
   -l INT     data encoding length
   -t INT     number of threads
@@ -94,6 +95,10 @@ Options:
   -B INT     Bloom query prefilter bits/key (1..64; 0 disables) [0]
   -F INT     Two-pass singleton filter log2 bitmap bits (23..40; 0 disables) [0]
 ```
+
+DBGPS2 uses 2^p hash-table partitions. Increasing `-p` increases partition
+overhead. With two-pass counting enabled, `-F` must be at least `p + 9`
+so each partition has room for one Bloom filter block.
 
 #### Redundancy and error correction
 

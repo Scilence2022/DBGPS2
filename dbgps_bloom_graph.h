@@ -69,11 +69,27 @@ static int c4x_set_bloom(kc_c4x_t *h, int bits_per_key)
     return 0;
 }
 
+/* The low p hash bits select the partition. The table entry stores the
+ * remaining hash bits above the fixed-width coverage counter. */
+static inline uint64_t c4x_table_key(const kc_c4x_t *h, uint64_t hash)
+{
+    return (hash >> h->p) << DBGPS_COUNT_BITS;
+}
+
+static inline unsigned short c4x_lookup(const kc_c4x_t *h, uint64_t hash)
+{
+    if (h->bloom && !dbgps_bloom_contains(h->bloom, hash)) return 0;
+    const kc_c4_t *table = h->h[hash & ((1U << h->p) - 1)];
+    if (!kh_size(table)) return 0;
+    khint_t pos = kc_c4_get(table, c4x_table_key(h, hash));
+    return pos == kh_end(table) ? 0 : kh_key(table, pos) & DBGPS_COUNT_MAX;
+}
+
 /* Called by the existing partition workers: each filter has one writer. */
 static inline void c4x_count_key(kc_c4x_t *h, int partition, uint64_t hash)
 {
     kc_c4_t *table = h->h[partition];
-    uint64_t key = hash >> h->p << DBGPS_COUNT_BITS;
+    uint64_t key = c4x_table_key(h, hash);
     khint_t pos;
     int absent;
     if (h->count_pass == 1) {

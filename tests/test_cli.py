@@ -66,6 +66,18 @@ def main():
             rows = [line.split("\t") for line in prefix.with_suffix(".strands").read_text().splitlines()]
             assert len(rows) == len(expected_rows)
             assert {int(index): dna for index, dna in rows} == expected_rows
+            if Path(binary).name == "DBGPS2":
+                for filters in ([], ["-B", "12"], ["-F", "24"], ["-B", "12", "-F", "24"]):
+                    result = subprocess.run([binary, "-p", "15", "-a", "1000", "-b", "1001",
+                                             "-o", str(prefix), *filters, *inputs],
+                                            capture_output=True, text=True, timeout=30)
+                    assert result.returncode == 0, result.stderr
+                    assert prefix.with_suffix(".strands").read_text().splitlines() == [
+                        f"{index}\t{dna}" for index, dna in expected_rows.items()
+                    ], filters
+                for options in (["-p", "13"], ["-p", "31"], ["-p", "15x"], ["-p", "15", "-F", "23"]):
+                    result = subprocess.run([binary, *options, *inputs], capture_output=True, text=True, timeout=5)
+                    assert result.returncode == 1 and "-p" in result.stderr, (options, result)
             # Omitting -E now validates CRC16 in both assemblers. Explicit
             # none still accepts the payload when the following CRC is bad.
             bad_reads = directory / "bad-crc.fa"

@@ -43,6 +43,29 @@ static void compare_counts(kc_c4x_t *exact, kc_c4x_t *filtered, uint64_t mask)
     printf("counting: %zu retained k-mers counted exactly; %zu singletons removed\n", retained, singletons);
 }
 
+static void test_read_limit(char *file)
+{
+    FILE *fp = fopen(file, "w");
+    assert(fp);
+    /* Only the first 32 bases count. Exercise reads shorter than k,
+     * exactly k, exactly the limit, and longer than a pipeline block. */
+    const char prefix[] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    fprintf(fp, ">short\nAAA\n>k\n%.31s\n>limit\n%s\n>long\n%s\n", prefix, prefix, prefix);
+    for (int i = 0; i < 4096; ++i) fputc('C', fp);
+    fputc('\n', fp);
+    fclose(fp);
+
+    uint64_t mask = (UINT64_C(1) << 62) - 1;
+    for (int filtered = 0; filtered <= 1; ++filtered) {
+        kc_c4x_t *h = filtered ? count_files_filtered(1, &file, 31, KC_BITS, 64, 2, 32, 23)
+                               : count_file(file, 31, KC_BITS, 64, 2, 32);
+        assert(h);
+        assert(query_cov(0, mask, h) == 5);  /* A^31 */
+        assert(query_cov(mask / 3, mask, h) == 0);  /* C^31 in discarded suffix */
+        c4x_destroy(h);
+    }
+}
+
 #ifdef TEST_DBGPS3
 static void test_load_more(char **files, const char *missing)
 {
@@ -144,6 +167,7 @@ int main(int argc, char **argv)
     c4x_prune_singletons(h);
     assert(kh_size(h->h[0]) == 0);
     c4x_destroy(h);
+    test_read_limit(files[0]);
 #ifdef TEST_DBGPS3
     test_load_more(files, missing);
 #endif
